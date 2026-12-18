@@ -47,7 +47,14 @@ var (
 	ErrWouldBlock                = errors.New("operation would block on IO")
 )
 
+const (
+	writeQueued uint32 = iota
+	writeStarted
+	writeCancelled
+)
+
 type writeRequest struct {
+	state  *uint32
 	data   []byte
 	result chan writeResult
 	sid    uint32
@@ -73,9 +80,8 @@ type Session struct {
 	streams    map[uint32]*Stream
 	streamLock sync.Mutex
 
-	die     chan struct{}
-	dieOnce sync.Once
-	closed  int32
+	die    chan struct{}
+	closed int32
 
 	socketReadError      atomic.Value
 	socketWriteError     atomic.Value
@@ -202,15 +208,11 @@ func (s *Session) Accept() (io.ReadWriteCloser, error) {
 }
 
 func (s *Session) Close() error {
-	var once bool
-	s.dieOnce.Do(func() {
-		atomic.StoreInt32(&s.closed, 1)
-		close(s.die)
-		once = true
-	})
-	if !once {
+	if !atomic.CompareAndSwapInt32(&s.closed, 0, 1) {
 		return io.ErrClosedPipe
 	}
+	err := s.conn.Close()
+	close(s.die)
 	s.streamLock.Lock()
 	for k, stream := range s.streams {
 		stream.sessionClose()
@@ -218,7 +220,7 @@ func (s *Session) Close() error {
 		delete(s.streams, k)
 	}
 	s.streamLock.Unlock()
-	return s.conn.Close()
+	return err
 }
 
 func (s *Session) IsClosed() bool {
@@ -547,9 +549,15 @@ func (s *Session) sendLoop() {
 				}
 			}
 			for {
+				if s.IsClosed() {
+					return
+				}
 				request, ok := s.sq.Pop()
 				if !ok {
 					break
+				}
+				if request.state != nil && !atomic.CompareAndSwapUint32(request.state, writeQueued, writeStarted) {
+					continue
 				}
 				hdr[0] = request.ver
 				hdr[1] = request.cmd
@@ -586,6 +594,15 @@ func (s *Session) writeFrameInternal(f Frame, deadline <-chan time.Time, class C
 		seq:    atomic.AddUint32(&s.requestID, 1),
 		result: resultCh,
 	}
+	if deadline != nil && f.cmd == cmdPSH {
+		req.state = new(uint32)
+		select {
+		case <-deadline:
+			resultChanPool.Put(resultCh)
+			return 0, ErrTimeout
+		default:
+		}
+	}
 	select {
 	case s.shaper <- req:
 	default:
@@ -611,6 +628,19 @@ func (s *Session) writeFrameInternal(f Frame, deadline <-chan time.Time, class C
 	case <-s.chSocketWriteError:
 		return 0, s.socketWriteError.Load().(error)
 	case <-deadline:
-		return 0, ErrTimeout
+		if req.state == nil {
+			return 0, ErrTimeout
+		}
+		if atomic.CompareAndSwapUint32(req.state, writeQueued, writeCancelled) {
+			resultChanPool.Put(resultCh)
+			return 0, ErrTimeout
+		}
+		select {
+		case result := <-resultCh:
+			resultChanPool.Put(resultCh)
+			return result.n, result.err
+		case <-s.die:
+			return 0, io.ErrClosedPipe
+		}
 	}
 }

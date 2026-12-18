@@ -146,14 +146,18 @@ func (p *streamProtoV1) write(b []byte) (n int, err error) {
 		return 0, err
 	}
 	var deadline <-chan time.Time
-	if d, ok := s.writeDeadline.Load().(time.Time); ok && !d.IsZero() {
-		timer := getTimer(time.Until(d))
+	expires, _ := s.writeDeadline.Load().(time.Time)
+	if !expires.IsZero() {
+		timer := getTimer(time.Until(expires))
 		defer putTimer(timer)
 		deadline = timer.C
 	}
 	sent := 0
 	frame := newFrame(1, cmdPSH, s.id)
 	for len(b) > 0 {
+		if deadline != nil && time.Until(expires) <= 0 {
+			return sent, ErrTimeout
+		}
 		size := len(b)
 		if size > s.frameSize {
 			size = s.frameSize
@@ -314,6 +318,7 @@ func (p *streamProtoV2) write(b []byte) (n int, err error) {
 	if err := s.checkWriteClosed(); err != nil {
 		return 0, err
 	}
+	total := len(b)
 	sent := 0
 	frame := newFrame(2, cmdPSH, s.id)
 	var deadlineTimer *time.Timer
@@ -322,16 +327,17 @@ func (p *streamProtoV2) write(b []byte) (n int, err error) {
 	}()
 	for {
 		deadline := (<-chan time.Time)(nil)
-		if d, ok := s.writeDeadline.Load().(time.Time); ok && !d.IsZero() {
-			dur := time.Until(d)
-			if dur < 0 {
-				dur = 0
+		expires, _ := s.writeDeadline.Load().(time.Time)
+		if !expires.IsZero() {
+			remaining := time.Until(expires)
+			if remaining <= 0 {
+				return sent, ErrTimeout
 			}
 			if deadlineTimer == nil {
-				deadlineTimer = time.NewTimer(dur)
+				deadlineTimer = time.NewTimer(remaining)
 			} else {
 				stopTimer(deadlineTimer)
-				deadlineTimer.Reset(dur)
+				deadlineTimer.Reset(remaining)
 			}
 			deadline = deadlineTimer.C
 		} else if deadlineTimer != nil {
@@ -356,12 +362,15 @@ func (p *streamProtoV2) write(b []byte) (n int, err error) {
 				}
 				frame.data = bts[:size]
 				nw, err := s.sess.writeFrameInternal(frame, deadline, CLSDATA)
-				atomic.AddUint32(&p.numWritten, uint32(size))
+				atomic.AddUint32(&p.numWritten, uint32(nw))
 				sent += nw
 				if err != nil {
 					return sent, err
 				}
 				bts = bts[size:]
+				if deadline != nil && sent < total && time.Until(expires) <= 0 {
+					return sent, ErrTimeout
+				}
 			}
 			b = b[n:]
 		}
