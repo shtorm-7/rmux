@@ -41,7 +41,8 @@ func newStreamProtoV1(s *Stream, sess *Session) *streamProtoV1 {
 func (p *streamProtoV1) pushRecv(buf []byte, timer *time.Timer) bool {
 	n := int32(len(buf))
 	s := p.s
-	if atomic.LoadInt32(&p.recvBuffered)+n <= p.recvLimit {
+	buffered := atomic.LoadInt32(&p.recvBuffered)
+	if buffered+n <= p.recvLimit {
 		p.bufferLock.Lock()
 		p.bufferRing.push(buf, buf)
 		p.bufferLock.Unlock()
@@ -55,11 +56,13 @@ func (p *streamProtoV1) pushRecv(buf []byte, timer *time.Timer) bool {
 		timeout = timer.C
 		defer stopTimer(timer)
 	}
-	for atomic.LoadInt32(&p.recvBuffered)+n > p.recvLimit {
+	for buffered+n > p.recvLimit {
 		select {
 		case <-p.chRecvSpace:
 		case <-timeout:
-			return false
+			if atomic.LoadInt32(&p.recvBuffered) >= buffered {
+				return false
+			}
 		case <-s.die:
 			p.bufferLock.Lock()
 			p.bufferRing.push(buf, buf)
@@ -73,6 +76,12 @@ func (p *streamProtoV1) pushRecv(buf []byte, timer *time.Timer) bool {
 			atomic.AddInt32(&p.recvBuffered, n)
 			return true
 		}
+		remaining := atomic.LoadInt32(&p.recvBuffered)
+		if timeout != nil && remaining < buffered && remaining+n > p.recvLimit {
+			stopTimer(timer)
+			timer.Reset(p.recvTimeout)
+		}
+		buffered = remaining
 	}
 	p.bufferLock.Lock()
 	p.bufferRing.push(buf, buf)
